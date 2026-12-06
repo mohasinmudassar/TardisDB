@@ -45,6 +45,17 @@
 
 #include "gflags/gflags.h"
 
+/// A value of a result column: aggregates that can be NULL (all but count) come wrapped in a NullableValue
+static const Native::Sql::Value & unwrap(const Native::Sql::Value & value) {
+    return value.type.nullable ? static_cast<const Native::Sql::NullableValue &>(value).getValue() : value;
+}
+static int64_t numericValue(const Native::Sql::Value & value) {
+    return static_cast<const Native::Sql::Numeric &>(unwrap(value)).value;
+}
+static int32_t integerValue(const Native::Sql::Value & value) {
+    return static_cast<const Native::Sql::Integer &>(unwrap(value)).value;
+}
+
 DEFINE_string(mode, "depth", "depth | fork | agentic | crossbranch | diffmerge | cycles | concurrent | schema | verify");
 DEFINE_string(divergences, "10,100,1000,10000,100000", "tuples updated by the branch and by main (diffmerge mode)");
 DEFINE_bool(gc, true, "collect versions no branch needs (DROP BRANCH) and overwrite versions of the current identifier");
@@ -289,11 +300,11 @@ private:
     static std::map<std::string, int64_t> branchSums;
     static std::string singleBranch;
     static void collectSingle(Native::Sql::SqlTuple * tuple) {
-        branchSums[singleBranch] = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
+        branchSums[singleBranch] = numericValue(*tuple->values[0]);
     }
     static void collectGrouped(Native::Sql::SqlTuple * tuple) {
         auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
-        branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+        branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = numericValue(*tuple->values[1]);
     }
     void check(const std::string & name) {
         int64_t expected = 0;
@@ -475,11 +486,11 @@ static void agenticMode() {
 static std::map<std::string, int64_t> branchSums;
 static void collectBranchSum(Native::Sql::SqlTuple * tuple) {
     auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
-    branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+    branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = numericValue(*tuple->values[1]);
 }
 static std::string singleBranch;
 static void collectSingleSum(Native::Sql::SqlTuple * tuple) {
-    branchSums[singleBranch] = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
+    branchSums[singleBranch] = numericValue(*tuple->values[0]);
 }
 
 static double queryMicros(Database & db, const std::string & query, void * callback, uint64_t runs) {
@@ -625,11 +636,11 @@ static std::map<std::string, Aggregates> aggregated;
 static void collectAggregates(Native::Sql::SqlTuple * tuple) {
     auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
     Aggregates a;
-    a.count = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
-    a.sum = static_cast<Native::Sql::Numeric &>(*tuple->values[2]).value;
-    a.min = static_cast<Native::Sql::Integer &>(*tuple->values[3]).value;
-    a.max = static_cast<Native::Sql::Integer &>(*tuple->values[4]).value;
-    a.avg = static_cast<Native::Sql::Integer &>(*tuple->values[5]).value;
+    a.count = numericValue(*tuple->values[1]);
+    a.sum = numericValue(*tuple->values[2]);
+    a.min = integerValue(*tuple->values[3]);
+    a.max = integerValue(*tuple->values[4]);
+    a.avg = integerValue(*tuple->values[5]);
     if (!aggregated.emplace(std::string(reinterpret_cast<const char *>(name.second), name.first), a).second) {
         throw std::runtime_error("branch returned twice");
     }
@@ -638,8 +649,8 @@ static void collectAggregates(Native::Sql::SqlTuple * tuple) {
 // SELECT count(*), sum(b) FROM t VERSION x
 static void collectSingle(Native::Sql::SqlTuple * tuple) {
     Aggregates a;
-    a.count = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
-    a.sum = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+    a.count = numericValue(*tuple->values[0]);
+    a.sum = numericValue(*tuple->values[1]);
     if (!aggregated.emplace("", a).second) throw std::runtime_error("more than one group");
 }
 
