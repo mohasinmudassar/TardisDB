@@ -66,9 +66,9 @@ DEFINE_string(aggregates, "sum(b)", "aggregates per branch (crossbranch mode)");
 DEFINE_uint64(maxk_baseline, 256, "crossbranch mode: largest k for which the per-branch baselines run");
 DEFINE_double(mainfrac, 0, "crossbranch mode: fraction of the tuples main updates after the forks");
 DEFINE_uint64(ops, 3000, "operations (verify mode)");
-DEFINE_string(topology, "mcts", "agentic mode: mcts | beam | bisect");
+DEFINE_string(topology, "mcts", "agentic mode: mcts | beam | bisect | migrate");
 DEFINE_uint64(iterations, 200, "agentic mode: MCTS iterations, beam rounds or bisected snapshots");
-DEFINE_uint64(width, 8, "agentic mode: children per node (mcts) or candidates per round (beam)");
+DEFINE_uint64(width, 8, "agentic mode: children per node (mcts) or candidates per round (beam, migrate)");
 DEFINE_uint64(mutations, 1000, "agentic mode: tuples updated per mutation (one group of t.g)");
 DEFINE_bool(deep, false, "verify mode: always fork the newest branch, which builds deep chains");
 DEFINE_bool(schema, false, "verify mode: also add columns to branches (ALTER TABLE), drop and update them");
@@ -202,6 +202,9 @@ static double membershipMiB(Database & db) {
 
 DEFINE_string(trace, "", "agentic mode: write the SQL statements to this file");
 DEFINE_string(memory, "", "agentic mode: write the memory after every round of beam and every snapshot and drop of bisect to this CSV file");
+DEFINE_string(mix, "column,index", "migrate: the migrations a candidate draws from: column (ADD COLUMN with a backfill), index (CREATE INDEX)");
+DEFINE_double(pass, 0.5, "migrate: probability that a candidate (or a fix of it) passes its tests");
+DEFINE_uint64(attempts, 3, "migrate: attempts of a candidate, the first and its fixes, each a branch forked from the previous one");
 
 struct Phases {
     // milliseconds; the phases without the compilation of their statements, which compile collects
@@ -234,6 +237,7 @@ public:
         sql("CREATE BRANCH " + name + " FROM " + parent + ";", ph.fork);
         _model[name] = _model.at(parent);
         if (_scores.count(parent)) _scores[name] = _scores.at(parent);
+        if (_columns.count(parent)) _columns[name] = _columns.at(parent);
         ++ph.forks;
     }
     /// a column of the branch (and of the branches forked from it later): score, default 0
@@ -274,7 +278,50 @@ public:
         sql("MERGE BRANCH " + source + " INTO main;", ph.resolve);
         _model["main"] = _model.at(source);
         if (_scores.count(source)) _scores["main"] = _scores.at(source); // MERGE takes the column over
+        if (_columns.count(source)) _columns["main"] = _columns.at(source); // and the migrated columns
     }
+
+    // migrate: schema migrations of a branch and their tests
+
+    /// ADD COLUMN with a backfill from the existing data: column = b * factor + g
+    void migrateColumn(const std::string & name, const std::string & column, int32_t factor) {
+        sql("ALTER TABLE t VERSION " + name + " ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0;", ph.alter);
+        sql("UPDATE t VERSION " + name + " SET " + column + " = b * " + std::to_string(factor) + " + g;", ph.mutate);
+        auto & values = _columns[name][column];
+        values.assign(_groups, 0);
+        for (uint64_t g = 0; g < _groups; ++g) values[g] = int64_t(_model.at(name)[g]) * factor + int64_t(g);
+    }
+    /// an index of the branch on g, which the point queries of its tests use
+    void migrateIndex(const std::string & name) {
+        sql("CREATE INDEX ON t (g) VERSION " + name + ";", ph.alter);
+    }
+    /// a fix: corrects one group of the column (or of b, for an index migration)
+    void fix(const std::string & name, const std::string & column, std::mt19937_64 & rng) {
+        if (column.empty() || !_columns[name].count(column)) { mutate(name, rng); return; }
+        const uint64_t group = rng() % _groups;
+        sql("UPDATE t VERSION " + name + " SET " + column + " = " + column + " + 1 WHERE g = " + std::to_string(group) + ";", ph.mutate);
+        _columns[name][column][group] += 1;
+    }
+    /// the tests of a migration: the column over all tuples (or a point query of one group, through
+    /// the index), each checked against the model
+    void test(const std::string & name, const std::string & column, std::mt19937_64 & rng) {
+        if (!column.empty()) {
+            branchSums.clear();
+            singleBranch = name;
+            sql("SELECT sum(" + column + ") FROM t VERSION " + name + ";", ph.evaluate, (void *) &collectSingle);
+            checkColumn(name, column);
+        } else {
+            const uint64_t group = rng() % _groups;
+            branchSums.clear();
+            singleBranch = name;
+            sql("SELECT sum(b) FROM t VERSION " + name + " WHERE g = " + std::to_string(group) + ";", ph.evaluate, (void *) &collectSingle);
+            const int64_t expected = int64_t(_model.at(name)[group]) * _groupSize;
+            if (branchSums[name] != expected) {
+                throw std::runtime_error("branch " + name + ": sum of group " + std::to_string(group) + " " + std::to_string(branchSums[name]) + ", expected " + std::to_string(expected));
+            }
+        }
+    }
+    uint64_t columns() const { return _columns.count("main") ? _columns.at("main").size() : 0; }
     /// main after the loop, outside the phases
     void checkMain() {
         double ignored = 0;
@@ -289,6 +336,13 @@ public:
             for (int32_t value : _scores.at("main")) expected += int64_t(value) * _groupSize;
             if (branchSums["main"] != expected) {
                 throw std::runtime_error("main: sum of score " + std::to_string(branchSums["main"]) + ", expected " + std::to_string(expected));
+            }
+        }
+        if (_columns.count("main")) {
+            for (auto & [column, values] : _columns.at("main")) {
+                branchSums.clear();
+                sql("SELECT sum(" + column + ") FROM t VERSION main;", ignored, (void *) &collectSingle);
+                checkColumn("main", column);
             }
         }
     }
@@ -315,10 +369,20 @@ private:
         }
     }
 
+    void checkColumn(const std::string & name, const std::string & column) {
+        int64_t expected = 0;
+        for (int64_t value : _columns.at(name).at(column)) expected += value * int64_t(_groupSize);
+        if (branchSums.count(name) == 0 || branchSums[name] != expected) {
+            throw std::runtime_error("branch " + name + ": sum of " + column + " " + (branchSums.count(name) ? std::to_string(branchSums[name]) : "missing") +
+                                     ", expected " + std::to_string(expected));
+        }
+    }
+
     Database _db;
     uint64_t _groups, _groupSize;
     std::map<std::string, std::vector<int32_t>> _model;
     std::map<std::string, std::vector<int32_t>> _scores; // score per group, of the branches with the column
+    std::map<std::string, std::map<std::string, std::vector<int64_t>>> _columns; // migrate: value per group of each migrated column
     std::ofstream _trace;
 };
 std::map<std::string, int64_t> Loop::branchSums;
@@ -466,6 +530,68 @@ static void agenticMode() {
             traceMemory("drop " + snap);
         }
         maxDepth = 2;
+    } else if (FLAGS_topology == "migrate") {
+        // each iteration is one schema migration of main: width candidates fork from main and each
+        // tries a migration drawn from --mix (a column with a backfill, or an index); all candidates
+        // first run the regression test in one query (b unchanged), then each its own tests; a
+        // candidate that fails forks a fix from itself and tests again, up to --attempts branches
+        // deep, which makes the tree bushy; the first candidate that passes is merged into main and
+        // the candidates are dropped with their fixes. Whether a test passes comes from the seed.
+        std::vector<std::string> mix;
+        std::stringstream kinds(FLAGS_mix);
+        for (std::string kind; std::getline(kinds, kind, ',');) {
+            if (kind != "column" && kind != "index") throw std::runtime_error("unknown migration " + kind);
+            mix.push_back(kind);
+        }
+        if (mix.empty() || FLAGS_attempts == 0) throw std::runtime_error("--mix and --attempts must not be empty");
+        std::bernoulli_distribution passes(FLAGS_pass);
+        loop.comment("data of main that the backfills derive from");
+        for (uint64_t g = 0; g < FLAGS_n / FLAGS_mutations; ++g) loop.mutate("main", rng);
+        uint64_t merged = 0;
+        for (uint64_t it = 0; it < FLAGS_iterations; ++it) {
+            const std::string column = "c" + std::to_string(it + 1);
+            loop.comment("migration " + std::to_string(it + 1));
+            std::vector<std::string> candidates, columns;
+            for (uint64_t w = 0; w < FLAGS_width; ++w) {
+                candidates.push_back(newName());
+                loop.fork(candidates.back(), "main");
+                const std::string & kind = mix[rng() % mix.size()];
+                if (kind == "column") {
+                    loop.migrateColumn(candidates.back(), column, 1 + int32_t(rng() % 9));
+                    columns.push_back(column);
+                } else {
+                    loop.migrateIndex(candidates.back());
+                    columns.push_back("");
+                }
+            }
+            loop.evaluate(candidates);  // regression test: b is unchanged in every candidate
+            std::string winner;
+            for (uint64_t w = 0; w < candidates.size() && winner.empty(); ++w) {
+                std::string attempt = candidates[w];
+                for (uint64_t a = 0; a < FLAGS_attempts; ++a) {
+                    if (a > 0) {
+                        const std::string fixed = newName();
+                        loop.comment("fix " + attempt);
+                        loop.fork(fixed, attempt);
+                        loop.fix(fixed, columns[w], rng);
+                        attempt = fixed;
+                    }
+                    loop.test(attempt, columns[w], rng);
+                    maxDepth = std::max(maxDepth, a + 1);
+                    if (passes(rng)) { winner = attempt; break; }
+                }
+            }
+            if (!winner.empty()) {
+                loop.comment("resolve: merge " + winner);
+                loop.merge(winner);
+                ++merged;
+            } else {
+                loop.comment("resolve: no candidate passes");
+            }
+            for (auto & candidate : candidates) loop.drop(candidate, true);
+            traceMemory("migration " + std::to_string(it + 1));
+        }
+        std::cerr << "migrate: " << merged << " of " << FLAGS_iterations << " migrations merged, main has " << loop.columns() << " new columns" << std::endl;
     } else {
         throw std::runtime_error("unknown topology");
     }

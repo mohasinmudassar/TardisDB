@@ -82,7 +82,23 @@ asks of the system.
   (`summarize.py` cuts it).
 * Each phase is timed without the compilation of its statements, which is reported as `compile_ms`.
 
-Not yet: `migrate` and `curate`, TPC-C/TPC-H data, and adapters for other systems.
+`migrate` runs as well, on the same table:
+
+* Each of `--iterations` migrations forks `--width` candidates from `main`; each candidate draws a
+  migration from `--mix`: `column` adds a column `ci` (`ALTER TABLE t VERSION x ADD COLUMN ci INTEGER NOT
+  NULL DEFAULT 0`) and backfills it from the data (`UPDATE t VERSION x SET ci = b * k + g`), `index`
+  builds an index of the branch (`CREATE INDEX ON t (g) VERSION x`).
+* Tests: all candidates first run a regression test in one cross-branch query (`b` unchanged), then
+  each its own (the sum of the new column, or a point query through the index). A candidate that fails
+  forks a fix from itself (one group of the column, or of `b`) and tests again, up to `--attempts`
+  branches deep, so the tree gets bushy. Whether a test passes comes from the seed (`--pass`).
+* Resolve: the first candidate that passes is merged into `main`, with its column; all candidates are
+  dropped with their fixes (`DROP BRANCH ... CASCADE`). `main` gains a column per merged column
+  migration, so later forks inherit a wider table. Every sum is checked against the model.
+* A cross-branch query cannot read a column that each candidate added by itself ("column is not
+  specified in every branch read"), so the column tests run per candidate.
+
+Not yet: `curate`, TPC-C/TPC-H data, and adapters for other systems.
 
 For R4, `branchBench --mode=crossbranch` measures the comparison step of a beam round in isolation:
 k candidates forked from `main` mutate a fraction of the tuples, and one aggregate per candidate is
