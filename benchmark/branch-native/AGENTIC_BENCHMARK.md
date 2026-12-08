@@ -98,7 +98,22 @@ asks of the system.
 * A cross-branch query cannot read a column that each candidate added by itself ("column is not
   specified in every branch read"), so the column tests run per candidate.
 
-Not yet: `curate`, TPC-C/TPC-H data, and adapters for other systems.
+`curate` runs too, on the same table:
+
+* `main` first gets one attribute per agent (`e1` ... `ek`, with k = `--width`), empty at first.
+* Every round, each agent forks from `main` and makes `--edits` updates, each of one attribute of one
+  group (`UPDATE t VERSION x SET ei = v WHERE g = k`). Most edits go to the agent's own attribute; a
+  share of `--overlap` goes to another agent's.
+* Evaluate: the whole team in one query, `SELECT branch, sum(e1), ..., sum(ek) FROM t VERSION (x1, ...,
+  xk) GROUP BY branch`. A query over several branches takes aggregates of columns but not of expressions,
+  so `sum(e1 + e2)` is not possible there.
+* Resolve: the agents merge back one after another (`MERGE BRANCH x INTO main ON CONFLICT KEEP SOURCE`
+  or `TARGET`, by `--on_conflict`) and are dropped. Two agents that changed the same attribute of the same
+  tuples conflict; changes to different attributes of the same tuples are not conflicts and both survive.
+  The model merges the same way, three-way per attribute and group, and `main` is checked after every
+  round, so a missed or a false conflict fails the run. The number of conflicts is printed at the end.
+
+Not yet: TPC-C/TPC-H data, and adapters for other systems.
 
 For R4, `branchBench --mode=crossbranch` measures the comparison step of a beam round in isolation:
 k candidates forked from `main` mutate a fraction of the tuples, and one aggregate per candidate is

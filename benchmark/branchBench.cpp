@@ -66,9 +66,9 @@ DEFINE_string(aggregates, "sum(b)", "aggregates per branch (crossbranch mode)");
 DEFINE_uint64(maxk_baseline, 256, "crossbranch mode: largest k for which the per-branch baselines run");
 DEFINE_double(mainfrac, 0, "crossbranch mode: fraction of the tuples main updates after the forks");
 DEFINE_uint64(ops, 3000, "operations (verify mode)");
-DEFINE_string(topology, "mcts", "agentic mode: mcts | beam | bisect | migrate");
+DEFINE_string(topology, "mcts", "agentic mode: mcts | beam | bisect | migrate | curate");
 DEFINE_uint64(iterations, 200, "agentic mode: MCTS iterations, beam rounds or bisected snapshots");
-DEFINE_uint64(width, 8, "agentic mode: children per node (mcts) or candidates per round (beam, migrate)");
+DEFINE_uint64(width, 8, "agentic mode: children per node (mcts), candidates per round (beam, migrate) or agents (curate)");
 DEFINE_uint64(mutations, 1000, "agentic mode: tuples updated per mutation (one group of t.g)");
 DEFINE_bool(deep, false, "verify mode: always fork the newest branch, which builds deep chains");
 DEFINE_bool(schema, false, "verify mode: also add columns to branches (ALTER TABLE), drop and update them");
@@ -205,6 +205,9 @@ DEFINE_string(memory, "", "agentic mode: write the memory after every round of b
 DEFINE_string(mix, "column,index", "migrate: the migrations a candidate draws from: column (ADD COLUMN with a backfill), index (CREATE INDEX)");
 DEFINE_double(pass, 0.5, "migrate: probability that a candidate (or a fix of it) passes its tests");
 DEFINE_uint64(attempts, 3, "migrate: attempts of a candidate, the first and its fixes, each a branch forked from the previous one");
+DEFINE_uint64(edits, 4, "curate: updates per agent and round, each one group of one attribute");
+DEFINE_double(overlap, 0.2, "curate: share of an agent's edits that go to the attributes of other agents");
+DEFINE_string(on_conflict, "source", "curate: who wins a conflict when an agent merges back: source (the agent) | target (main)");
 
 struct Phases {
     // milliseconds; the phases without the compilation of their statements, which compile collects
@@ -322,6 +325,60 @@ public:
         }
     }
     uint64_t columns() const { return _columns.count("main") ? _columns.at("main").size() : 0; }
+
+    // curate: agents fill in attributes of the same tuples and merge back
+
+    /// an attribute that the agents fill in, empty (0) at first
+    void addAttribute(const std::string & name, const std::string & column) {
+        sql("ALTER TABLE t VERSION " + name + " ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0;", ph.alter);
+        _columns[name][column].assign(_groups, 0);
+    }
+    /// one edit of an agent: a new value for one attribute of one group
+    void edit(const std::string & name, const std::string & column, uint64_t group, int32_t value) {
+        sql("UPDATE t VERSION " + name + " SET " + column + " = " + std::to_string(value) + " WHERE g = " + std::to_string(group) + ";", ph.mutate);
+        _columns.at(name).at(column)[group] = value;
+    }
+    /// the agents side by side in one query: the sum of each attribute per agent (a query over
+    /// several branches takes aggregates of columns, not of expressions, so we add them up here)
+    void compare(const std::vector<std::string> & names) {
+        std::string list, sums;
+        for (auto & name : names) list += (list.empty() ? "" : ", ") + name;
+        for (auto & [column, values] : _columns.at(names[0])) sums += ", sum(" + column + ")";
+        branchSums.clear();
+        sql("SELECT branch" + sums + " FROM t VERSION (" + list + ") GROUP BY branch;", ph.evaluate, (void *) &collectGroupedTotal);
+        for (auto & name : names) checkAttributes(name);
+    }
+    /// merges an agent into main; base is main when the agent forked. An attribute of a group that
+    /// both the agent and main changed since then is a conflict, which --on_conflict decides. Returns the
+    /// conflicting attributes of groups.
+    uint64_t mergeBack(const std::string & name, const std::map<std::string, std::vector<int64_t>> & base, bool keepSource) {
+        sql("MERGE BRANCH " + name + " INTO main ON CONFLICT KEEP " + (keepSource ? "SOURCE;" : "TARGET;"), ph.resolve);
+        uint64_t conflicts = 0;
+        for (auto & [column, values] : _columns.at(name)) {
+            auto & target = _columns.at("main").at(column);
+            for (uint64_t g = 0; g < _groups; ++g) {
+                const int64_t was = base.at(column)[g];
+                if (values[g] == was) continue;  // the agent left it alone
+                if (target[g] != was) {
+                    ++conflicts;
+                    if (!keepSource) continue;
+                }
+                target[g] = values[g];
+            }
+        }
+        return conflicts;
+    }
+    /// main after each round, outside the phases
+    void checkMainAttributes() {
+        double ignored = 0;
+        std::string total;
+        for (auto & [column, values] : _columns.at("main")) total += (total.empty() ? "" : " + ") + column;
+        branchSums.clear();
+        singleBranch = "main";
+        sql("SELECT sum(" + total + ") FROM t VERSION main;", ignored, (void *) &collectSingle);
+        checkAttributes("main");
+    }
+    const std::map<std::string, std::vector<int64_t>> & attributes(const std::string & name) const { return _columns.at(name); }
     /// main after the loop, outside the phases
     void checkMain() {
         double ignored = 0;
@@ -356,6 +413,12 @@ private:
     static void collectSingle(Native::Sql::SqlTuple * tuple) {
         branchSums[singleBranch] = numericValue(*tuple->values[0]);
     }
+    static void collectGroupedTotal(Native::Sql::SqlTuple * tuple) {
+        auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
+        int64_t total = 0;
+        for (size_t i = 1; i < tuple->values.size(); ++i) total += numericValue(*tuple->values[i]);
+        branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = total;
+    }
     static void collectGrouped(Native::Sql::SqlTuple * tuple) {
         auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
         branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = numericValue(*tuple->values[1]);
@@ -369,6 +432,16 @@ private:
         }
     }
 
+    void checkAttributes(const std::string & name) {
+        int64_t expected = 0;
+        for (auto & [column, values] : _columns.at(name)) {
+            for (int64_t value : values) expected += value * int64_t(_groupSize);
+        }
+        if (branchSums.count(name) == 0 || branchSums[name] != expected) {
+            throw std::runtime_error("branch " + name + ": sum of the attributes " + (branchSums.count(name) ? std::to_string(branchSums[name]) : "missing") +
+                                     ", expected " + std::to_string(expected));
+        }
+    }
     void checkColumn(const std::string & name, const std::string & column) {
         int64_t expected = 0;
         for (int64_t value : _columns.at(name).at(column)) expected += value * int64_t(_groupSize);
@@ -592,6 +665,47 @@ static void agenticMode() {
             traceMemory("migration " + std::to_string(it + 1));
         }
         std::cerr << "migrate: " << merged << " of " << FLAGS_iterations << " migrations merged, main has " << loop.columns() << " new columns" << std::endl;
+    } else if (FLAGS_topology == "curate") {
+        // A team of agents cleans up the same table. Each agent looks after its own attribute
+        // (agent i fills in column ei), but with --overlap some of its edits land in another
+        // agent's attribute. Every round, each agent forks from main, makes its edits, the team
+        // is compared in one query, and then the agents merge back one after another. Two agents
+        // that changed the same attribute of the same tuples conflict, and --on_conflict decides who wins.
+        // Changes to different attributes of the same tuples are not conflicts and must both survive.
+        if (FLAGS_on_conflict != "source" && FLAGS_on_conflict != "target") throw std::runtime_error("--on_conflict must be source or target");
+        const bool keepSource = FLAGS_on_conflict == "source";
+        const uint64_t agents = FLAGS_width, groups = FLAGS_n / FLAGS_mutations;
+        loop.comment("one attribute per agent");
+        for (uint64_t i = 1; i <= agents; ++i) loop.addAttribute("main", "e" + std::to_string(i));
+        std::bernoulli_distribution foreign(FLAGS_overlap);
+        int32_t nextValue = 0;  // every edit writes a new value, so an edit is always a change
+        uint64_t conflicts = 0, merges = 0;
+        for (uint64_t it = 0; it < FLAGS_iterations; ++it) {
+            loop.comment("round " + std::to_string(it + 1));
+            const auto base = loop.attributes("main");
+            std::vector<std::string> team;
+            for (uint64_t i = 1; i <= agents; ++i) {
+                team.push_back(newName());
+                loop.fork(team.back(), "main");
+                for (uint64_t e = 0; e < FLAGS_edits; ++e) {
+                    uint64_t owner = i;
+                    if (agents > 1 && foreign(rng)) owner = 1 + (i + rng() % (agents - 1)) % agents;  // someone else's attribute
+                    loop.edit(team.back(), "e" + std::to_string(owner), rng() % groups, ++nextValue);
+                }
+            }
+            loop.compare(team);
+            loop.comment("merge the team back");
+            for (auto & agent : team) {
+                conflicts += loop.mergeBack(agent, base, keepSource);
+                ++merges;
+            }
+            for (auto & agent : team) loop.drop(agent);
+            loop.checkMainAttributes();
+            traceMemory("round " + std::to_string(it + 1));
+        }
+        maxDepth = 1;
+        std::cerr << "curate: " << merges << " merges, " << conflicts << " conflicting attributes of groups (" << conflicts * FLAGS_mutations
+                  << " tuples), kept the " << FLAGS_on_conflict << std::endl;
     } else {
         throw std::runtime_error("unknown topology");
     }
