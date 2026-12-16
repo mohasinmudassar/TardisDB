@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <future>
+#include <iostream>
 #include <mutex>
 #include <thread>
 
@@ -64,6 +66,34 @@ namespace {
                 EXPECT_LT(ident, table._deleted.size()) << name << " " << branch->name;
             }
         }
+    }
+
+    // a subquery runs as a statement of its own and latches again what the outer statement holds. A new
+    // branch that asks for the catalog in between waits for the outer statement, so the subquery must not wait for it
+    TEST(ConcurrencyTest, SubqueriesBesideNewBranches) {
+        Database db;
+        exec(db, "create table t ( k integer not null , x integer not null );");
+        for (int k = 0; k < 10; ++k) exec(db, "insert into t ( k , x ) values ( " + std::to_string(k) + " , " + std::to_string(k) + " );");
+        std::atomic<bool> done(false);
+        auto branches = std::async(std::launch::async, [&]() {
+            for (int i = 0; !done; ++i) {
+                exec(db, "create branch b" + std::to_string(i) + " from main;");
+                exec(db, "drop branch b" + std::to_string(i) + ";");
+            }
+        });
+        auto queries = std::async(std::launch::async, [&]() {
+            for (int i = 0; i < 300; ++i) {
+                QueryCompiler::compileAndExecute("select sum(x) from t where x < ( select max(x) from t );", db, (void *) &collect);
+                EXPECT_EQ(result, "(36)");
+            }
+        });
+        if (queries.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+            std::cerr << "the subquery and the new branch wait for each other" << std::endl;
+            std::abort(); // the threads would never end
+        }
+        done = true;
+        queries.get();
+        branches.get();
     }
 
     TEST(ConcurrencyTest, BranchesInParallel) {
