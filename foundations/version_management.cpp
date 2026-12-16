@@ -1015,6 +1015,7 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
         std::unique_ptr<Native::Sql::SqlTuple> tuple;  // to be written
         std::unique_ptr<Native::Sql::SqlTuple> merged; // the version of src, the base of the next merge
         const void * predecessor;
+        std::vector<uint8_t> bytes = {};               // backs tuple if it is a copy: char and varchar values point into it
     };
     std::vector<Action> actions;
     std::vector<std::pair<Table *, size_t>> addedColumns; // to the schema of dst
@@ -1173,8 +1174,9 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
                 auto s = load_version(tid, *table, inSource);
                 if (!base) {
                     // inserted on the side of src
-                    auto copy = Native::Sql::SqlTuple::load(tuple_bytes(*s).data(), types);
-                    actions.push_back({table, tid, Kind::Insert, std::move(copy), std::move(s), nullptr});
+                    auto bytes = tuple_bytes(*s);
+                    auto copy = Native::Sql::SqlTuple::load(bytes.data(), types);
+                    actions.push_back({table, tid, Kind::Insert, std::move(copy), std::move(s), nullptr, std::move(bytes)});
                 } else if (!equal_tuples(*s, *base)) {
                     if (!resolves) {
                         conflict(tid, "deleted in the target and changed in the source");
@@ -1183,8 +1185,9 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
                         actions.push_back({table, tid, Kind::Write, nullptr, std::move(s), nullptr});
                         result.resolved += 1;
                     } else {
-                        auto copy = Native::Sql::SqlTuple::load(tuple_bytes(*s).data(), types);
-                        actions.push_back({table, tid, Kind::Insert, std::move(copy), std::move(s), nullptr});
+                        auto bytes = tuple_bytes(*s);
+                        auto copy = Native::Sql::SqlTuple::load(bytes.data(), types);
+                        actions.push_back({table, tid, Kind::Insert, std::move(copy), std::move(s), nullptr, std::move(bytes)});
                         result.resolved += 1;
                     }
                 }

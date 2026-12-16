@@ -122,6 +122,24 @@ namespace {
         EXPECT_EQ(query("select k , x , y from t where k = 1;"), Rows({"(1, 12, 102)"}));
     }
 
+    // rows that only the source has are copied, and their strings must outlive the copying
+    TEST_F(BranchStatementTest, MergeKeepsStringsOfInsertedRows) {
+        exec("create table s ( k integer not null , v varchar ( 20 ) not null , c char ( 2 ) not null );");
+        exec("insert into s ( k , v , c ) values ( 1 , 'main' , 'GC' );");
+        exec("create branch b from master;");
+        exec("insert into s version b ( k , v , c ) values ( 2 , 'hello world' , 'BC' );");
+        exec("insert into s version b ( k , v , c ) values ( 3 , 'd' , 'GC' );");
+        exec("merge branch b into master;");
+        EXPECT_EQ(query("select k from s where v = 'hello world' and c = 'BC';"), Rows({"(2)"}));
+        EXPECT_EQ(query("select k from s where v = 'd' and c = 'GC';"), Rows({"(3)"}));
+
+        // deleted in the target, changed in the source: KEEP SOURCE brings the row back
+        exec("update s version b set v = 'changed there' where k = 1;");
+        exec("delete from s where k = 1;");
+        exec("merge branch b into master on conflict keep source;");
+        EXPECT_EQ(query("select k from s where v = 'changed there';"), Rows({"(1)"}));
+    }
+
     TEST_F(BranchStatementTest, MergeConflictsChangeNothing) {
         createTable();
         exec("create branch b from master;");
